@@ -506,6 +506,54 @@ async function verInfo() {
   return { ver: 'v39', notes: '', size: '75.2 MB', force: 0, url: 'https://cby663700.github.io/chengya-xuetang/' };
 }
 
+/* ---------- v50：使用反馈 ----------
+   收件箱在 Netlify Blobs：
+     fb/index           { ids: [...], n: 总条数 }
+     fb/item/<id>       单条反馈（含 AI 识别结果）
+   状态：new 收到 / todo 已排期 / doing 在改 / done 已上线 vX / drop 不做（附原因）
+   AI 只做「识别 + 出改法 + 出验收点」，不直接改代码；代码改动仍走构建与回归。 */
+const FB_CATS = {
+  good: '好用（想夸或想保留）', bad: '不好用（出问题、卡、看不懂）',
+  improve: '改进建议', bank: '想加题库 / 题目', feat: '想要新功能', boost: '已有功能要加強'
+};
+const FB_ST = { new: '已收到', todo: '已排期', doing: '正在做', done: '已上线', drop: '暂不做' };
+function fbPub(it) {
+  const ai = it.ai || {};
+  return {
+    id: it.id, ts: it.ts, cat: it.cat, catName: FB_CATS[it.cat] || it.cat,
+    txt: it.txt, st: it.st, stName: FB_ST[it.st] || it.st, note: it.note || '',
+    ver: it.ver, doneVer: it.doneVer || '',
+    ai: ai.kind ? { kind: ai.kind, level: ai.level, reply: ai.reply, plan: ai.plan || [], test: ai.test || [], risk: ai.risk || '' } : null
+  };
+}
+function fbPrompt(it) {
+  return '你是「橙芽学堂」的产品经理 + 测试负责人。这是一个家长/孩子刚提的使用反馈，请做四件事。\n' +
+    '反馈分类：' + (FB_CATS[it.cat] || it.cat) + '\n' +
+    '反馈原文：' + it.txt + '\n' +
+    '客户端版本：' + (it.ver || '未知') + '；设备标识：' + (it.ua || '未知') + '\n' +
+    '要求：\n' +
+    '1. kind：把它归到一个具体模块（如 练脑、练一练、口算、学一学、教材、奖励、家长端、锁屏、语音、同步、界面）。\n' +
+    '2. level：P0 影响正常用 / P1 明显别扭 / P2 优化。只有「打不开、数据丢、点了没反应」才算 P0。\n' +
+    '3. reply：给对方看的一句话，40 字内，说清你理解到的问题，不要客套、不要承诺时间。\n' +
+    '4. plan：2 条改法，每条 30 字内，要具体到改哪个页面/哪段逻辑。\n' +
+    '5. test：3 条验收点，每条 24 字内，必须能点着操作验证（如「练脑第 1 条连播 3 轮不黑屏」）。\n' +
+    '6. risk：一句话说这次改动可能跟哪个已有功能冲突。\n' +
+    '只输出 JSON：{"kind":"...","level":"P1","reply":"...","plan":["...","..."],"test":["...","...","..."],"risk":"..."}';
+}
+function fbClean(j) {
+  if (!j || typeof j !== 'object') return null;
+  const arr = (a, n, len) => {
+    const o = [];
+    for (const x of (Array.isArray(a) ? a : [])) { const s = String(x || '').trim(); if (s && o.length < n) o.push(s.slice(0, len)); }
+    return o;
+  };
+  return {
+    kind: String(j.kind || '').slice(0, 12), level: /^P[012]$/.test(j.level) ? j.level : 'P2',
+    reply: String(j.reply || '').slice(0, 80), plan: arr(j.plan, 3, 60),
+    test: arr(j.test, 4, 60), risk: String(j.risk || '').slice(0, 80)
+  };
+}
+
 /* ---------- 主入口 ---------- */
 function apiPath(u) {
   let p = u.pathname.replace(/\/+$/, '') || '/';
@@ -550,6 +598,98 @@ export default async (req, context) => {
     if (p === '/pub/fix') return bad('已经是云端了，不用再开隧道');
     if (p === '/tts') return bad('云端不合成语音，用设备自带语音或本地语音包', 404);
     if (p === '/report' || p === '/auto') return js({ ok: true });
+
+    /* ---------- v50 反馈：收件 ---------- */
+    if (p === '/fb' && req.method === 'POST') {
+      let body = {};
+      try { body = await req.json(); } catch (e) { return bad('不是合法 JSON'); }
+      const txt = String(body.txt || '').replace(/\s+/g, ' ').trim().slice(0, 800);
+      if (txt.length < 3) return bad('再多写两句吧，最少 3 个字');
+      const id = 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const cat = FB_CATS[body.cat] ? body.cat : 'improve';
+      const it = {
+        id, ts: now(), cat, txt,
+        dev: String(body.dev || '').slice(0, 40), contact: String(body.contact || '').slice(0, 60),
+        ver: String(body.ver || '').slice(0, 12), ua: String(body.ua || '').slice(0, 90),
+        st: 'new', ai: null
+      };
+      /* AI 认一遍：识别模块 / 严重度 / 给对方的一句话 / 改法 / 验收点。
+         模型挂了也照样收件，不能让反馈丢掉。 */
+      try {
+        const r = await ask(env, fbPrompt(it), 0.25, 700);
+        if (r && r.ok) { let j = extract(r.text); if (Array.isArray(j)) j = j[0]; it.ai = fbClean(j); }
+      } catch (e) { }
+      await sset('fb/item/' + id, it);
+      const idx = await sget('fb/index', { ids: [], n: 0 });
+      const ids = Array.isArray(idx.ids) ? idx.ids.slice() : [];
+      ids.unshift(id);
+      await sset('fb/index', { ids: ids.slice(0, 400), n: num(idx.n) + 1 });
+      return js({ ok: true, item: fbPub(it) });
+    }
+    if (p === '/fb/mine') {
+      const dev = String(q.get('d') || '').slice(0, 40);
+      if (!dev) return js({ ok: true, items: [] });
+      const idx = await sget('fb/index', { ids: [] });
+      const ids = (Array.isArray(idx.ids) ? idx.ids : []).slice(0, 200);
+      const out = [];
+      for (const id of ids) {
+        const it = await sget('fb/item/' + id, null);
+        if (it && it.dev === dev) out.push(fbPub(it));
+        if (out.length >= 20) break;
+      }
+      return js({ ok: true, items: out });
+    }
+    if (p === '/fb/list') {
+      const key = String((env && env.FB_KEY) || '');
+      if (!key) return bad('后台没配 FB_KEY，作者侧先关着', 403);
+      if (String(q.get('k') || '') !== key) return bad('口令不对', 403);
+      const idx = await sget('fb/index', { ids: [] });
+      const ids = (Array.isArray(idx.ids) ? idx.ids : []).slice(0, num(q.get('lim'), 60));
+      const items = [];
+      for (const id of ids) { const it = await sget('fb/item/' + id, null); if (it) items.push(Object.assign(fbPub(it), { dev: it.dev, ua: it.ua, contact: it.contact })); }
+      return js({ ok: true, n: num(idx.n), items });
+    }
+    if (p === '/fb/st' && req.method === 'POST') {
+      const key = String((env && env.FB_KEY) || '');
+      let body = {};
+      try { body = await req.json(); } catch (e) { return bad('不是合法 JSON'); }
+      if (!key || String(body.k || '') !== key) return bad('口令不对', 403);
+      const it = await sget('fb/item/' + String(body.id || ''), null);
+      if (!it) return bad('没这条反馈', 404);
+      if (FB_ST[body.st]) it.st = body.st;
+      if (typeof body.note === 'string') it.note = body.note.slice(0, 200);
+      if (typeof body.doneVer === 'string') it.doneVer = body.doneVer.slice(0, 12);
+      await sset('fb/item/' + it.id, it);
+      return js({ ok: true, item: fbPub(it) });
+    }
+    /* 作者侧：把所有未处理反馈压成一份改进清单（AI 归纳，重复的合并） */
+    if (p === '/fb/digest') {
+      const key = String((env && env.FB_KEY) || '');
+      if (!key || String(q.get('k') || '') !== key) return bad('口令不对', 403);
+      const idx = await sget('fb/index', { ids: [] });
+      const ids = (Array.isArray(idx.ids) ? idx.ids : []).slice(0, 40);
+      const list = [];
+      for (const id of ids) { const it = await sget('fb/item/' + id, null); if (it && it.st !== 'drop') list.push(it); }
+      if (!list.length) return js({ ok: true, text: '暂时没有待处理反馈', groups: [] });
+      let src = '';
+      for (const it of list) src += '-' + '[' + it.cat + '][' + (it.ai && it.ai.level || '') + '] ' + it.txt + '\n';
+      const prompt = '你是「橙芽学堂」的迭代负责人。下面是最近收到的用户反馈原始条目：\n' + src +
+        '\n请合并同类项，输出最多 8 组：每组给 module（模块）、need（一句话需求，24 字内）、count（提到几次）、' +
+        'risk（可能与哪个已有功能冲突）、accept（2 条验收点，每条 20 字内）。' +
+        '只输出 JSON 数组：[{"module":"","need":"","count":1,"risk":"","accept":["",""]}]';
+      const r = await ask(env, prompt, 0.3, 900);
+      if (!r.ok) return bad(r.msg);
+      let j = extract(r.text);
+      if (!Array.isArray(j)) j = [j];
+      const groups = [];
+      for (const g of j) {
+        if (!g || !g.need || groups.length >= 8) continue;
+        const acc = [];
+        for (const a of (g.accept || [])) if (a && acc.length < 3) acc.push(String(a).slice(0, 50));
+        groups.push({ module: String(g.module || '').slice(0, 12), need: String(g.need).slice(0, 60), count: num(g.count, 1), risk: String(g.risk || '').slice(0, 60), accept: acc });
+      }
+      return js({ ok: true, total: list.length, groups });
+    }
 
     if (p === '/gen') return await doGen(env, q);
 
