@@ -505,6 +505,7 @@ async function verInfo() {
   } catch (e) { }
   return { ver: 'v39', notes: '', size: '75.2 MB', force: 0, url: 'https://cby663700.github.io/chengya-xuetang/' };
 }
+// redeploy touch 2026-12-07 20:45
 
 /* ---------- v50：使用反馈 ----------
    收件箱在 Netlify Blobs：
