@@ -392,16 +392,27 @@ function stuSummary(info) {
   const t = num(info.total), r = num(info.right);
   if (t) parts.push('累计 ' + t + ' 题、正确率 ' + Math.round(r * 100 / Math.max(1, t)) + '%');
   const sb = info.sub || {};
-  for (const name of ['语文', '数学', '认知']) {
-    const v = sb[name];
+  for (const code of Object.keys(SUB)) {
+    const v = sb[code];
     if (v && typeof v === 'object' && num(v.n) >= 5) {
-      parts.push(name + ' ' + num(v.n) + ' 题、正确率 ' + Math.round(num(v.c) * 100 / Math.max(1, num(v.n))) + '%');
+      parts.push(SUB[code][0] + ' ' + num(v.n) + ' 题、正确率 ' + Math.round(num(v.c) * 100 / Math.max(1, num(v.n))) + '%');
     }
   }
+  /* v46：错题以前直接把 key 拼进提示，模型就照着念「错得最多的是 a1」；
+     真实结构是 key -> {q:题面, n:次数}，这里取题面，取不到才退回 key */
   const w = info.wrong || {}, wk = Object.keys(w);
   if (wk.length) {
-    wk.sort((x, y) => num(w[y]) - num(w[x]));
-    parts.push('错得最多的是 ' + wk.slice(0, 4).map(x => x + '(' + w[x] + '次)').join('、'));
+    const rows = [];
+    for (const k of wk) {
+      const v = w[k];
+      const n = (v && typeof v === 'object') ? num(v.n) : num(v);
+      const q = (v && typeof v === 'object' && v.q) ? String(v.q) : '';
+      if (n > 0) rows.push({ k, n, q });
+    }
+    rows.sort((a, b) => b.n - a.n);
+    if (rows.length) {
+      parts.push('错得最多的是 ' + rows.slice(0, 4).map(x => (x.q ? x.q.slice(0, 20) : x.k) + '(' + x.n + '次)').join('、'));
+    }
   }
   const days = info.days || [];
   if (Array.isArray(days) && days.length) {
