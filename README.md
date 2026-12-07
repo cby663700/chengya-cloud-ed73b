@@ -8,3 +8,5 @@
 - 探活：`/api/ping`
 - 接口：`/api/sync`（做题量）、`/api/remote`（家长设置与任务）、`/api/gen`（AI 出题）、
   `/api/advice`、`/api/snap`、`/api/ver`
+
+<!-- redeploy to pick up env vars -->
