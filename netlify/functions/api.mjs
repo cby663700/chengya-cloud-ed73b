@@ -601,6 +601,16 @@ export default async (req, context) => {
     if (p === '/report' || p === '/auto') return js({ ok: true });
 
     /* ---------- v50 反馈：收件 ---------- */
+    if (p === '/fb/probe') {
+      const out = { store: '', read: '', write: '', key: String((env && env.FB_KEY) || '').length };
+      try {
+        const s = await store();
+        out.store = 'ok';
+        try { const v = await s.get('fb/index', { type: 'json' }); out.read = v ? 'hit:' + JSON.stringify(v).slice(0, 60) : 'null'; } catch (e) { out.read = String(e).slice(0, 200); }
+        try { await s.setJSON('fb/probe', { t: Date.now() }); out.write = 'ok'; } catch (e) { out.write = String(e).slice(0, 200); }
+      } catch (e) { out.store = String(e).slice(0, 200); }
+      return js(Object.assign({ ok: true }, out));
+    }
     if (p === '/fb' && req.method === 'POST') {
       let body = {};
       try { body = await req.json(); } catch (e) { return bad('不是合法 JSON'); }
