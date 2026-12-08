@@ -74,6 +74,14 @@ function num(v, d) { const n = parseInt(v, 10); return Number.isFinite(n) ? n : 
 function imax(a, b) { return num(a) >= num(b) ? num(a) : num(b); }
 function jstr(v) { try { return typeof v === 'string' ? v : JSON.stringify(v || {}); } catch (e) { return '{}'; } }
 function jparse(v) { try { return typeof v === 'string' ? (JSON.parse(v) || {}) : (v || {}); } catch (e) { return {}; } }
+/* v58：档案号 = 家长自己起的档案身份证。4-16 位，字母（大小写都算）、数字、- 和 _，
+   至少含一个字母（全数字容易撞号），区分大小写，前后空格自动去掉。 */
+const FID_RE = /^[A-Za-z0-9_-]{4,16}$/;
+function fidOk(v) {
+  const t = String(v || '').trim();
+  return FID_RE.test(t) && /[A-Za-z]/.test(t);
+}
+function fidOf(v) { return fidOk(v) ? String(v).trim() : ''; }
 
 /* ---------- 存储层 ---------- */
 let _store = null;
@@ -168,7 +176,8 @@ async function syncPut(body) {
   let dev = String(body.device || '').slice(0, 40);
   if (!dev) dev = 'dev-' + crypto.createHash('sha1').update(String(body.ip || '')).digest('hex').slice(0, 8);
   const days = (body.days && typeof body.days === 'object') ? body.days : {};
-  const key = 'dev/' + dev;
+  const fid = fidOf(body.fid);
+  const key = (fid ? ('fid/' + fid + '/dev/' + dev) : ('dev/' + dev));
   const old = await sget(key, null);
   const dd = (old && old.days) ? old.days : {};
   let rows = 0;
@@ -195,6 +204,7 @@ async function syncPut(body) {
     study: body.study || (old ? old.study : {}),
     studyBy: body.studyBy || (old ? old.studyBy : {}),
     ver: num(body.ver),
+    fid: fid,
     ts: t,
     days: dd
   };
@@ -204,13 +214,15 @@ async function syncPut(body) {
 }
 
 /* ---------- 同步：家长端汇总视图 ---------- */
-async function syncView() {
-  const blobs = await slist('dev/');
+async function syncView(fid) {
+  const F = fidOf(fid);
+  const prefix = F ? ('fid/' + F + '/dev/') : 'dev/';
+  const blobs = await slist(prefix);
   const days = {};
   const devs = [];
   let best = null, bestScore = -1;
   for (const b of blobs) {
-    const dev = b.key.slice(4);
+    const dev = b.key.slice(prefix.length);
     const r = await sget(b.key, null);
     if (!r) continue;
     devs.push({ device: dev, ts: num(r.ts) });
@@ -230,7 +242,7 @@ async function syncView() {
   const dayRight = Object.keys(days).reduce((a, k) => a + num(days[k].c), 0);
   const upd = Math.max(num(best && best.ts), ...devs.map(x => num(x.ts)), 0);
   return {
-    ok: true, src: 'cloud', child: (best && best.child) || '',
+    ok: true, src: 'cloud', fid: F, child: (best && best.child) || '',
     days, devices: devs, device: (best && best.device) || '',
     total: Math.max(num(best && best.total), daySum),
     totalRight: Math.max(num(best && best.totalRight), dayRight),
@@ -758,6 +770,29 @@ export default async (req, context) => {
 
     if (p === '/ai/ocr') return bad('云端版暂时不接拍照识别，先在家里电脑开着时录作业');
 
+    if (p === '/fid') {
+      /* v58：档案号登记处。孩子端建档/改名都写这里，家长端绑定前先查这里的名字，
+         这样家长一眼能确认「是不是自己孩子」。 */
+      if (req.method === 'POST') {
+        let body = {};
+        try { body = await req.json(); } catch (e) { return bad('不是合法 JSON'); }
+        const fid = String((body && body.fid) || '').trim();
+        if (!fidOk(fid)) return bad('档案号要 4-16 位，只能字母、数字、- 和 _，并且至少有一个字母');
+        const name = String((body && body.name) || '').trim().slice(0, 12);
+        const old = await sget('fidreg/' + fid, null);
+        const rec = { fid: fid, name: name || ((old && old.name) || ''), updated: now() };
+        await sset('fidreg/' + fid, rec);
+        return js({ ok: true, fid: rec.fid, name: rec.name, updated: rec.updated });
+      }
+      const fid = String(q.get('fid') || '').trim();
+      if (!fidOk(fid)) return bad('档案号格式不对：4-16 位，字母数字-_，至少一个字母');
+      const r = await sget('fidreg/' + fid, null);
+      if (r) return js({ ok: true, exists: true, fid: fid, name: String(r.name || ''), updated: num(r.updated), src: 'reg' });
+      const v = await syncView(fid);
+      if (v && !v.empty) return js({ ok: true, exists: true, fid: fid, name: String(v.child || ''), updated: num(v.updated), src: 'sync' });
+      return js({ ok: true, exists: false, fid: fid });
+    }
+
     if (p === '/sync') {
       if (req.method === 'POST') {
         let body = {};
@@ -766,7 +801,7 @@ export default async (req, context) => {
         delete body.pin;
         return js(await syncPut(body));
       }
-      return js(await syncView());
+      return js(await syncView(q.get('fid') || ''));
     }
 
     if (p === '/snap') {
@@ -774,15 +809,20 @@ export default async (req, context) => {
         let body = {};
         try { body = await req.json(); } catch (e) { return bad('不是合法 JSON'); }
         const d = (body && body.data) ? body.data : body;
-        if (body && body.reset) { await sset('snap', { ok: true, empty: true, reset: now() }); return js({ ok: true, reset: true }); }
-        const old = await sget('snap', {});
+        /* v58：一份档案一个快照键，凭档号换设备就能拉回同一份记录 */
+        const F = fidOf(body && body.fid);
+        const SK = F ? ('snap/' + F) : 'snap';
+        if (body && body.reset) { await sset(SK, { ok: true, empty: true, reset: now() }); return js({ ok: true, reset: true, fid: F }); }
+        const old = await sget(SK, {});
         const merged = snapMerge(old.data || {}, d || {});
         merged.ts = imax(merged.ts, now());
-        await sset('snap', { ok: true, data: merged, updated: now() });
-        return js({ ok: true, updated: now(), data: merged });
+        merged.fid = F;
+        await sset(SK, { ok: true, data: merged, updated: now(), fid: F });
+        return js({ ok: true, updated: now(), data: merged, fid: F });
       }
-      const s = await sget('snap', {});
-      return js({ ok: true, data: s.data || {}, updated: num(s.updated) });
+      const F2 = fidOf(q.get('fid'));
+      const s = await sget(F2 ? ('snap/' + F2) : 'snap', {});
+      return js({ ok: true, data: s.data || {}, updated: num(s.updated), fid: F2, exists: !!(s && s.data && Object.keys(s.data).length) });
     }
 
     if (p === '/backup') {
