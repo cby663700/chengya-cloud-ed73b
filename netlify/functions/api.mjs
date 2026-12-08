@@ -1,6 +1,6 @@
+/* WSH-OWNER-2026 · © 2026 文山·黑了黑 · 仅限本人及授权用户使用，禁止商用与二次开发 */
 /* force redeploy 1796713172 */
 /* 橙芽学堂 · 云端后端（Netlify Functions + Netlify Blobs）
- *
  * 目标：家里电脑关机，网页端和 APP 照样能读写、能出题。
  * 存储全部在 Netlify Blobs（免费版自带），AI 走智谱（Key 只放环境变量）。
  *
@@ -21,6 +21,8 @@ import crypto from 'node:crypto';
 const API_URL = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
 const STORE_NAME = 'chengya';
 
+/* WSH-OWNER-2026：云端每条记录都带归属标记，导出来也能看出是谁的作品 */
+const OWNER = '文山·黑了黑';
 const STAGE = {
   k: ['幼儿园大班（5-6 岁，基本不识字，靠听题干作答）',
     '10 或 20 以内加减法、数一数、比多少、比大小长短高矮、拼音（声母韵母）、识字（给拼音选字）、量词、反义词、生活常识'],
@@ -205,6 +207,7 @@ async function syncPut(body) {
     study: body.study || (old ? old.study : {}),
     studyBy: body.studyBy || (old ? old.studyBy : {}),
     ver: num(body.ver),
+    owner: OWNER,
     fid: fid,
     ts: t,
     days: dd
@@ -769,7 +772,63 @@ export default async (req, context) => {
       return js({ ok: true, text: String(r.text || '').slice(0, 120) });
     }
 
-    if (p === '/ai/ocr') return bad('云端版暂时不接拍照识别，先在家里电脑开着时录作业');
+    /* 云端拍照识别：智谱视觉模型（glm-4v-flash 免费额度够用；可在 Netlify 环境变量 VISION_MODEL 覆盖） */
+async function askVision(env, prompt, dataUrl) {
+  const key = envKey(env);
+  if (!key) return { ok: false, msg: '云端还没配 ZHIPU_KEY，识别用不了，先手动录入' };
+  const model = (env && env.VISION_MODEL) || 'glm-4v-flash';
+  let r;
+  try {
+    r = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+      body: JSON.stringify({
+        model: model,
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: dataUrl } }, { type: 'text', text: prompt }] }],
+        temperature: 0.1,
+        max_tokens: 900
+      })
+    });
+  } catch (e) { return { ok: false, msg: '连不上智谱：' + String(e).slice(0, 60) }; }
+  if (!r.ok) {
+    const txt = await r.text().catch(() => '');
+    return { ok: false, msg: '智谱返回 ' + r.status + ' ' + String(txt).slice(0, 80) };
+  }
+  try {
+    const j = await r.json();
+    const c = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+    return { ok: true, text: c || '' };
+  } catch (e) { return { ok: false, msg: '响应解析失败' }; }
+}
+
+if (p === '/ai/ocr') {
+      /* v58：把作业截图/拍照直接发上来，云端用视觉模型认字 —— 不再依赖家里电脑开着 */
+      let body = {};
+      try { body = await req.json(); } catch (e) { return bad('不是合法 JSON'); }
+      let img = String((body && body.img) || '');
+      if (!img) return bad('没有图片');
+      if (img.indexOf('data:') !== 0) img = 'data:image/jpeg;base64,' + img;
+      if (img.length > 9000000) return bad('图片太大，手机拍的原图请用截图');
+      const prompt = '这是一张小学生的作业记录（可能是家长群截图或作业本照片）。请把孩子要做/要交的作业逐条抽出来，' +
+        '只输出 JSON 数组，不要解释。每条格式：{"n":"作业内容（含页码题号，原样保留不要改写）","sub":"语文|数学|英语|其他","m":预计分钟数（整数，5-60）}。' +
+        '最多 8 条；同一段话里的多个小题号尽量拆成不同条目；看不清的不要瞎猜，直接省略。';
+      const r = await askVision(env, prompt, img);
+      if (!r.ok) return bad(r.msg);
+      let j = extract(r.text);
+      if (j && !Array.isArray(j)) j = j.items || (j.list || null);
+      if (!j || !j.length) return bad('没认出来，重拍一张更清楚的，或者手动录入');
+      const items = [];
+      for (const x of j.slice(0, 8)) {
+        if (!x) continue;
+        const n = String((typeof x === 'string') ? x : (x.n || x.name || x.text || '')).trim().slice(0, 120);
+        if (!n) continue;
+        let sub = String((x.sub || x.subject || '其他')).trim();
+        if (['语文', '数学', '英语'].indexOf(sub) < 0) sub = '其他';
+        items.push({ n: n, sub: sub, m: Math.max(5, Math.min(60, num(x.m, 15))) });
+      }
+      if (!items.length) return bad('没认出来，重拍一张更清楚的，或者手动录入');
+      return js({ ok: true, items: items, model: (env && env.VISION_MODEL) || 'glm-4v-flash' });
+    }
 
     if (p === '/fid') {
       /* v58：档案号登记处。孩子端建档/改名都写这里，家长端绑定前先查这里的名字，
@@ -781,9 +840,21 @@ export default async (req, context) => {
         if (!fidOk(fid)) return bad('档案号要 4-16 位，只能字母、数字、- 和 _，并且至少有一个字母');
         const name = String((body && body.name) || '').trim().slice(0, 12);
         const old = await sget('fidreg/' + fid, null);
-        const rec = { fid: fid, name: name || ((old && old.name) || ''), updated: now() };
+        const rec = { fid: fid, name: name || ((old && old.name) || ''), updated: now(), owner: OWNER };
         await sset('fidreg/' + fid, rec);
         return js({ ok: true, fid: rec.fid, name: rec.name, updated: rec.updated });
+      }
+      /* v58：家长端没绑定档号时，先问这里「这台孩子端有哪些档号」，一眼就能选 */
+      if (q.get('list')) {
+        const bl = await slist('fidreg/');
+        const items = [];
+        for (const b of bl.slice(0, 12)) {
+          const r0 = await sget(b.key, null);
+          if (!r0) continue;
+          items.push({ fid: String(r0.fid || b.key.slice(7)), name: String(r0.name || ''), updated: num(r0.updated) });
+        }
+        items.sort((a, b2) => num(b2.updated) - num(a.updated));
+        return js({ ok: true, items: items });
       }
       const fid = String(q.get('fid') || '').trim();
       if (!fidOk(fid)) return bad('档案号格式不对：4-16 位，字母数字-_，至少一个字母');
@@ -818,7 +889,7 @@ export default async (req, context) => {
         const merged = snapMerge(old.data || {}, d || {});
         merged.ts = imax(merged.ts, now());
         merged.fid = F;
-        await sset(SK, { ok: true, data: merged, updated: now(), fid: F });
+        await sset(SK, { ok: true, data: merged, updated: now(), fid: F, owner: OWNER });
         return js({ ok: true, updated: now(), data: merged, fid: F });
       }
       const F2 = fidOf(q.get('fid'));
