@@ -1,3 +1,4 @@
+/* force redeploy 1796713172 */
 /* 橙芽学堂 · 云端后端（Netlify Functions + Netlify Blobs）
  *
  * 目标：家里电脑关机，网页端和 APP 照样能读写、能出题。
