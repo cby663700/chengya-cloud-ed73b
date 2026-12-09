@@ -571,6 +571,95 @@ function fbClean(j) {
   };
 }
 
+/* ---------- 学习榜单 ---------- */
+/* v60：榜单只读公开的小名/分数，不返回档案号；测试号、探针号一律不参与。 */
+function bjKey(off) {
+  const t = new Date(Date.now() + 8 * 3600 * 1000 - (off || 0) * 86400000);
+  return t.toISOString().slice(0, 10).replace(/-/g, '');
+}
+function rankDayMap(days) {
+  const m = {};
+  if (!days || typeof days !== 'object') return m;
+  for (const k in days) {
+    const kk = String(k).replace(/-/g, '');
+    if (!/^\d{8}$/.test(kk)) continue;
+    const v = days[k];
+    if (!v || typeof v !== 'object') continue;
+    m[kk] = v;
+  }
+  return m;
+}
+function rankStats(d) {
+  const map = rankDayMap(d && d.days);
+  let n = 0, c = 0, active = 0, sec = 0;
+  for (let i = 0; i < 14; i++) {
+    const v = map[bjKey(i)];
+    if (!v) continue;
+    const vn = num(v.n), vc = num(v.c);
+    n += vn; c += Math.min(vc, vn); sec += num(v.sec);
+    if (vn > 0) active++;
+  }
+  const acc = n ? c / n : 0;
+  const subs = {};
+  const sub = (d && d.sub) || {};
+  for (const k in sub) if (num(sub[k] && sub[k].n) > 0) subs[k] = 1;
+  const study = (d && d.study) || {};
+  for (const k in study) if (num(study[k]) > 0) subs[k] = 1;
+  const breadth = Math.min(1, Object.keys(subs).length / 4);
+  const volume = Math.min(1, n / 300);
+  const keep = Math.min(1, active / 7);
+  const score = Math.round(volume * 40 + acc * 30 + keep * 20 + breadth * 10);
+  return {
+    n: n, c: c, sec: sec, active: active,
+    acc: Math.round(acc * 100), score: score,
+    subs: Object.keys(subs).length,
+    total: num(d && d.total), totalRight: num(d && d.totalRight)
+  };
+}
+function rankSkip(fid, name) {
+  const f = String(fid || '').toLowerCase();
+  const n = String(name || '');
+  if (f === 'csh-88888888') return true;
+  if (/test|probe|demo|88888888/.test(f)) return true;
+  if (/测试|探针|demo/i.test(n)) return true;
+  return false;
+}
+function rankStage(d, reg) {
+  const st = (d && d.set && d.set.pick && d.set.pick.st) ||
+    (d && d.set && d.set.level) || (d && d.child && d.child.grade) ||
+    (reg && reg.stage) || 'k';
+  return /^(k|g[1-6])$/.test(String(st)) ? String(st) : 'k';
+}
+async function rankView(meFid) {
+  const bl = await slist('fidreg/');
+  const items = [];
+  for (const b of bl.slice(0, 200)) {
+    const fid = String(b.key || '').replace(/^fidreg\//, '').trim();
+    if (!fid) continue;
+    const reg = await sget('fidreg/' + fid, null);
+    const snap = await sget('snap/' + fid, null);
+    const d = (snap && snap.data) ? snap.data : {};
+    const name = String((reg && reg.name) || (d.child && d.child.name) || '').trim().slice(0, 12);
+    if (!name || rankSkip(fid, name)) continue;
+    const st = rankStats(d);
+    if (!st.n) continue;
+    items.push({
+      id: crypto.createHash('sha1').update(fid).digest('hex').slice(0, 10),
+      n: name, av: String((d.child && (d.child.avaImg || d.child.ava)) || '').slice(0, 80),
+      st: rankStage(d, reg), city: String((reg && reg.city) || (d.child && d.child.city) || '文山').slice(0, 12),
+      score: st.score, acc: st.acc, active: st.active, qn: st.n, total: st.total,
+      elig: st.n >= 20 ? 1 : 0
+    });
+  }
+  items.sort((a, b) => b.score - a.score || b.qn - a.qn || b.acc - a.acc);
+  const me = meFid ? (function(){
+    const id = crypto.createHash('sha1').update(String(meFid)).digest('hex').slice(0, 10);
+    for (let i = 0; i < items.length; i++) if (items[i].id === id) return items[i];
+    return null;
+  })() : null;
+  return { ok: true, generated: now(), items: items.slice(0, 100), me: me };
+}
+
 /* ---------- 主入口 ---------- */
 function apiPath(u) {
   let p = u.pathname.replace(/\/+$/, '') || '/';
@@ -830,6 +919,8 @@ if (p === '/ai/ocr') {
       return js({ ok: true, items: items, model: (env && env.VISION_MODEL) || 'glm-4v-flash' });
     }
 
+    if (p === '/rank') return js(await rankView(String(q.get('fid') || '')));
+
     if (p === '/fid') {
       /* v58：档案号登记处。孩子端建档/改名都写这里，家长端绑定前先查这里的名字，
          这样家长一眼能确认「是不是自己孩子」。 */
@@ -839,8 +930,12 @@ if (p === '/ai/ocr') {
         const fid = String((body && body.fid) || '').trim();
         if (!fidOk(fid)) return bad('档案号要 4-16 位，只能字母、数字、- 和 _，并且至少有一个字母');
         const name = String((body && body.name) || '').trim().slice(0, 12);
+        const city = String((body && body.city) || '').trim().slice(0, 12);
+        const stage = String((body && body.stage) || '').trim();
         const old = await sget('fidreg/' + fid, null);
         const rec = { fid: fid, name: name || ((old && old.name) || ''), updated: now(), owner: OWNER };
+        if (city) rec.city = city; else if (old && old.city) rec.city = old.city;
+        if (/^(k|g[1-6])$/.test(stage)) rec.stage = stage; else if (old && old.stage) rec.stage = old.stage;
         await sset('fidreg/' + fid, rec);
         return js({ ok: true, fid: rec.fid, name: rec.name, updated: rec.updated });
       }
