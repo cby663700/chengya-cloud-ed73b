@@ -865,7 +865,7 @@ export default async (req, context) => {
 async function askVision(env, prompt, dataUrl) {
   const key = envKey(env);
   if (!key) return { ok: false, msg: '云端还没配 ZHIPU_KEY，识别用不了，先手动录入' };
-  const model = (env && env.VISION_MODEL) || 'glm-4v-flash';
+  const model = (env && env.VISION_MODEL) || 'glm-4v-plus';
   let r;
   try {
     r = await fetch(API_URL, {
@@ -874,8 +874,8 @@ async function askVision(env, prompt, dataUrl) {
       body: JSON.stringify({
         model: model,
         messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: dataUrl } }, { type: 'text', text: prompt }] }],
-        temperature: 0.1,
-        max_tokens: 900
+        temperature: 0,
+        max_tokens: 1200
       })
     });
   } catch (e) { return { ok: false, msg: '连不上智谱：' + String(e).slice(0, 60) }; }
@@ -898,9 +898,11 @@ if (p === '/ai/ocr') {
       if (!img) return bad('没有图片');
       if (img.indexOf('data:') !== 0) img = 'data:image/jpeg;base64,' + img;
       if (img.length > 9000000) return bad('图片太大，手机拍的原图请用截图');
-      const prompt = '这是一张小学生的作业记录（可能是家长群截图或作业本照片）。请把孩子要做/要交的作业逐条抽出来，' +
-        '只输出 JSON 数组，不要解释。每条格式：{"n":"作业内容（含页码题号，原样保留不要改写）","sub":"语文|数学|英语|其他","m":预计分钟数（整数，5-60）}。' +
-        '最多 8 条；同一段话里的多个小题号尽量拆成不同条目；看不清的不要瞎猜，直接省略。';
+      const prompt = '这是一张小学生的作业记录（可能是家长群截图或作业本照片）。请严格执行两步：\n' +
+        '第一步，逐字转写图片里所有与作业有关的中文、数字、页码、题号，不翻译、不改写、不补字、不联想；\n' +
+        '第二步，只把“孩子需要完成或提交的作业”逐条抽出来。\n' +
+        '只输出一个 JSON 对象，不要解释，不要 Markdown。格式：{"raw":"逐字转写的内容","items":[{"n":"作业内容（含页码题号，原样保留）","sub":"语文|数学|英语|其他","m":预计分钟数（整数，5-60）}]}。\n' +
+        '最多 8 条；同一段里的多个题号尽量拆开；老师表扬、聊天、红包、无关通知不要收进 items；看不清的字写“□”，不要瞎猜。';
       const r = await askVision(env, prompt, img);
       if (!r.ok) return bad(r.msg);
       let j = extract(r.text);
@@ -916,7 +918,7 @@ if (p === '/ai/ocr') {
         items.push({ n: n, sub: sub, m: Math.max(5, Math.min(60, num(x.m, 15))) });
       }
       if (!items.length) return bad('没认出来，重拍一张更清楚的，或者手动录入');
-      return js({ ok: true, items: items, model: (env && env.VISION_MODEL) || 'glm-4v-flash' });
+      return js({ ok: true, items: items, model: (env && env.VISION_MODEL) || 'glm-4v-plus' });
     }
 
     if (p === '/rank') return js(await rankView(String(q.get('fid') || '')));
